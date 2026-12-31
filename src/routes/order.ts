@@ -1,29 +1,21 @@
-import express from "express";
-import { adminOnly } from "../middlewares/auth.js";
+import { Router } from "express";
 import {
   allOrders,
+  cancel,
   deleteOrder,
-  getSingleOrder,
   myOrders,
   newOrder,
   processOrder,
+  singleOrder,
 } from "../controllers/order.js";
+import { adminOnly, customerOnly } from "../middlewares/auth.js";
 
-const app = express.Router();
-
-// route - /api/v1/order/new
-app.post("/new", newOrder);
-
-// route - /api/v1/order/my
-app.get("/my", myOrders);
-
-// route - /api/v1/order/my
-app.get("/all", adminOnly, allOrders);
-
-app
-  .route("/:id")
-  .get(getSingleOrder)
-  .put(adminOnly, processOrder)
-  .delete(adminOnly, deleteOrder);
-
-export default app;
+// /api/v1/order
+export const orderRoutes = Router()
+  .post("/new", customerOnly, newOrder)
+  .get("/my", customerOnly, myOrders)
+  .get("/all", adminOnly, allOrders)
+  .get("/:id", customerOnly, singleOrder)
+  .post("/:id/cancel", customerOnly, cancel)
+  .put("/:id", adminOnly, processOrder)
+  .delete("/:id", adminOnly, deleteOrder);

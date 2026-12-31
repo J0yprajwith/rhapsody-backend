@@ -1,102 +1,123 @@
-import { stripe } from "../app.js";
-import { TryCatch } from "../middlewares/error.js";
+import { config } from "../config.js";
+import { handler } from "../middlewares/error.js";
+import { Checkout } from "../models/checkout.js";
 import { Coupon } from "../models/coupon.js";
-import ErrorHandler from "../utils/utility-class.js";
+import { services } from "../services/index.js";
+import { placeOrder } from "../services/orders.js";
+import { priceCart } from "../services/pricing.js";
+import { HttpError } from "../utils/http-error.js";
+import { toPaise } from "../utils/money.js";
+import {
+  cartInput,
+  checkoutInput,
+  newCouponInput,
+  readId,
+  updateCouponInput,
+} from "../utils/validate.js";
 
-export const createPaymentIntent = TryCatch(async (req, res, next) => {
-  const { amount } = req.body;
-console.log("1");
-  if (!amount) return next(new ErrorHandler("Please enter amount", 400));
-console.log("2");
-  const paymentIntent = await stripe.paymentIntents.create({
-    amount: Number(amount) * 100,
-    currency: "inr",
-  });
-console.log("3");
-  return res.status(201).json({
-    success: true,
-    clientSecret: paymentIntent.client_secret,
-  });
+/** What this cart costs right now. Open to guests, changes nothing. */
+export const quote = handler(async (req, res) => {
+  const { items, coupon } = cartInput.parse(req.body ?? {});
+  res.json({ success: true, quote: await priceCart(items, coupon) });
 });
 
-export const newCoupon = TryCatch(async (req, res, next) => {
-  const { code, amount } = req.body;
+export const startPayment = handler(async (req, res) => {
+  const { items, coupon, shippingInfo } = checkoutInput.parse(req.body ?? {});
+  const cart = await priceCart(items, coupon);
 
-  if (!code || !amount)
-    return next(new ErrorHandler("Please enter both coupon and amount", 400));
+  const problem = cart.lines.find((line) => line.problem);
+  if (problem) throw new HttpError(409, `${problem.name}: ${problem.problem}`);
+  if (cart.removed.length > 0)
+    throw new HttpError(409, "Something in your cart is no longer sold. Please check your cart.");
+  if (cart.couponProblem) throw new HttpError(409, cart.couponProblem);
 
-  await Coupon.create({ code, amount });
-
-  return res.status(201).json({
-    success: true,
-    message: `Coupon ${code} Created Successfully`,
+  const payment = await services.createPayment({
+    amount: toPaise(cart.total),
+    userId: req.user!._id,
+    name: req.user!.name,
+    deliverTo: shippingInfo,
   });
+
+  await Checkout.create({
+    paymentIntentId: payment.id,
+    user: req.user!._id,
+    shippingInfo,
+    orderItems: cart.lines.map(({ productId, name, photo, price, quantity }) => ({
+      productId,
+      name,
+      photo,
+      price,
+      quantity,
+    })),
+    subtotal: cart.subtotal,
+    tax: cart.tax,
+    shippingCharges: cart.shippingCharges,
+    discount: cart.discount,
+    total: cart.total,
+    coupon: cart.coupon,
+  });
+
+  res.status(201).json({ success: true, clientSecret: payment.clientSecret, quote: cart });
 });
 
-export const applyDiscount = TryCatch(async (req, res, next) => {
-  const { coupon } = req.query;
+/**
+ * Stripe calls this when a payment succeeds, so the order is still made if the
+ * shopper closes the tab the moment they have paid.
+ */
+export const webhook = handler(async (req, res) => {
+  if (!config.stripeWebhookSecret) throw new HttpError(404, "Webhook is not set up");
 
-  const discount = await Coupon.findOne({ code: coupon });
+  let paymentId: string | null;
+  try {
+    paymentId = await services.readWebhook(
+      req.body as Buffer,
+      String(req.headers["stripe-signature"] ?? "")
+    );
+  } catch {
+    throw new HttpError(400, "Bad signature");
+  }
 
-  if (!discount) return next(new ErrorHandler("Invalid Coupon Code", 400));
-
-  return res.status(200).json({
-    success: true,
-    discount: discount.amount,
-  });
+  if (paymentId) {
+    try {
+      await placeOrder(paymentId);
+    } catch (error) {
+      // 404: a payment from elsewhere on this Stripe account. 409: already
+      // refunded. Neither gets better if Stripe sends it again.
+      if (!(error instanceof HttpError && [404, 409].includes(error.statusCode))) throw error;
+    }
+  }
+  res.json({ received: true });
 });
 
-export const allCoupons = TryCatch(async (req, res, next) => {
-  const coupons = await Coupon.find({});
-
-  return res.status(200).json({
-    success: true,
-    coupons,
-  });
+export const newCoupon = handler(async (req, res) => {
+  const coupon = await Coupon.create(newCouponInput.parse(req.body ?? {}));
+  res.status(201).json({ success: true, message: `Coupon ${coupon.code} was created` });
 });
 
-export const getCoupon = TryCatch(async (req, res, next) => {
-  const { id } = req.params;
-
-  const coupon = await Coupon.findById(id);
-
-  if (!coupon) return next(new ErrorHandler("Invalid Coupon ID", 400));
-
-  return res.status(200).json({
-    success: true,
-    coupon,
-  });
+export const allCoupons = handler(async (_req, res) => {
+  const coupons = await Coupon.find().sort({ _id: -1 });
+  res.json({ success: true, coupons });
 });
 
-export const updateCoupon = TryCatch(async (req, res, next) => {
-  const { id } = req.params;
+const findById = async (id: unknown) => {
+  const coupon = await Coupon.findById(readId(id, "Coupon"));
+  if (!coupon) throw new HttpError(404, "Coupon not found");
+  return coupon;
+};
 
-  const { code, amount } = req.body;
+export const singleCoupon = handler(async (req, res) => {
+  res.json({ success: true, coupon: await findById(req.params.id) });
+});
 
-  const coupon = await Coupon.findById(id);
-
-  if (!coupon) return next(new ErrorHandler("Invalid Coupon ID", 400));
-
-  if (code) coupon.code = code;
-  if (amount) coupon.amount = amount;
-
+export const updateCoupon = handler(async (req, res) => {
+  const coupon = await findById(req.params.id);
+  coupon.set(updateCouponInput.parse(req.body ?? {}));
   await coupon.save();
-
-  return res.status(200).json({
-    success: true,
-    message: `Coupon ${coupon.code} Updated Successfully`,
-  });
+  res.json({ success: true, message: `Coupon ${coupon.code} was updated` });
 });
 
-export const deleteCoupon = TryCatch(async (req, res, next) => {
-  const { id } = req.params;
-
-  const coupon = await Coupon.findByIdAndDelete(id);
-
-  if (!coupon) return next(new ErrorHandler("Invalid Coupon ID", 400));
-
-  return res.status(200).json({
-    success: true,
-    message: `Coupon ${coupon.code} Deleted Successfully`,
-  });
+export const deleteCoupon = handler(async (req, res) => {
+  const coupon = await findById(req.params.id);
+  await coupon.deleteOne();
+  res.json({ success: true, message: `Coupon ${coupon.code} was deleted` });
 });

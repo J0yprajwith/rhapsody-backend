@@ -1,429 +1,187 @@
-import { myCache } from "../app.js";
-import { TryCatch } from "../middlewares/error.js";
+import { handler } from "../middlewares/error.js";
 import { Order } from "../models/order.js";
 import { Product } from "../models/product.js";
 import { User } from "../models/user.js";
-import {
-  calculatePercentage,
-  getChartData,
-  getInventories,
-} from "../utils/features.js";
+import { growth, monthly } from "../services/stats.js";
+import { cached } from "../utils/cache.js";
 
-export const getDashboardStats = TryCatch(async (req, res, next) => {
-  let stats = {};
+// A cancelled order was refunded, so it never counts as money earned.
+const SOLD = { status: { $ne: "Cancelled" as const } };
 
-  const key = "admin-stats";
+const categoryShares = async () => {
+  const rows = await Product.aggregate<{ _id: string; count: number }>([
+    { $group: { _id: "$category", count: { $sum: 1 } } },
+    { $sort: { count: -1, _id: 1 } },
+  ]);
+  const total = rows.reduce((sum, row) => sum + row.count, 0);
+  return rows.map(({ _id, count }) => ({
+    name: _id,
+    count,
+    percent: Math.round((count / total) * 100),
+  }));
+};
 
-  if (myCache.has(key)) stats = JSON.parse(myCache.get(key) as string);
-  else {
-    const today = new Date();
-    const sixMonthsAgo = new Date();
-    sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
-
-    const thisMonth = {
-      start: new Date(today.getFullYear(), today.getMonth(), 1),
-      end: today,
-    };
-
-    const lastMonth = {
-      start: new Date(today.getFullYear(), today.getMonth() - 1, 1),
-      end: new Date(today.getFullYear(), today.getMonth(), 0),
-    };
-
-    const thisMonthProductsPromise = Product.find({
-      createdAt: {
-        $gte: thisMonth.start,
-        $lte: thisMonth.end,
+const orderTotals = async () => {
+  const [row] = await Order.aggregate([
+    { $match: SOLD },
+    {
+      $group: {
+        _id: null,
+        revenue: { $sum: "$total" },
+        sales: { $sum: "$subtotal" },
+        tax: { $sum: "$tax" },
+        delivery: { $sum: "$shippingCharges" },
+        discount: { $sum: "$discount" },
       },
-    });
+    },
+  ]);
+  return (row ?? { revenue: 0, sales: 0, tax: 0, delivery: 0, discount: 0 }) as Record<
+    "revenue" | "sales" | "tax" | "delivery" | "discount",
+    number
+  >;
+};
 
-    const lastMonthProductsPromise = Product.find({
-      createdAt: {
-        $gte: lastMonth.start,
-        $lte: lastMonth.end,
-      },
-    });
+const lastTwo = (series: number[]) => growth(series.at(-1) ?? 0, series.at(-2) ?? 0);
 
-    const thisMonthUsersPromise = User.find({
-      createdAt: {
-        $gte: thisMonth.start,
-        $lte: thisMonth.end,
-      },
-    });
-
-    const lastMonthUsersPromise = User.find({
-      createdAt: {
-        $gte: lastMonth.start,
-        $lte: lastMonth.end,
-      },
-    });
-
-    const thisMonthOrdersPromise = Order.find({
-      createdAt: {
-        $gte: thisMonth.start,
-        $lte: thisMonth.end,
-      },
-    });
-
-    const lastMonthOrdersPromise = Order.find({
-      createdAt: {
-        $gte: lastMonth.start,
-        $lte: lastMonth.end,
-      },
-    });
-
-    const lastSixMonthOrdersPromise = Order.find({
-      createdAt: {
-        $gte: sixMonthsAgo,
-        $lte: today,
-      },
-    });
-
-    const latestTransactionsPromise = Order.find({})
-      .select(["orderItems", "discount", "total", "status"])
-      .limit(4);
-
+export const dashboard = handler(async (_req, res) => {
+  const stats = await cached("admin:dashboard", async () => {
     const [
-      thisMonthProducts,
-      thisMonthUsers,
-      thisMonthOrders,
-      lastMonthProducts,
-      lastMonthUsers,
-      lastMonthOrders,
-      productsCount,
-      usersCount,
-      allOrders,
-      lastSixMonthOrders,
+      orders,
+      products,
+      users,
+      totals,
+      orderCount,
+      productCount,
+      userCount,
       categories,
-      femaleUsersCount,
-      latestTransaction,
+      genders,
+      latest,
+      lowStock,
     ] = await Promise.all([
-      thisMonthProductsPromise,
-      thisMonthUsersPromise,
-      thisMonthOrdersPromise,
-      lastMonthProductsPromise,
-      lastMonthUsersPromise,
-      lastMonthOrdersPromise,
+      monthly(Order, 6, { sum: ["total"], match: SOLD }),
+      monthly(Product, 2),
+      monthly(User, 2),
+      orderTotals(),
+      Order.countDocuments(SOLD),
       Product.countDocuments(),
       User.countDocuments(),
-      Order.find({}).select("total"),
-      lastSixMonthOrdersPromise,
-      Product.distinct("category"),
-      User.countDocuments({ gender: "female" }),
-      latestTransactionsPromise,
+      categoryShares(),
+      User.aggregate<{ _id: string | null; count: number }>([
+        { $group: { _id: "$gender", count: { $sum: 1 } } },
+      ]),
+      Order.find().sort({ createdAt: -1 }).limit(5).populate("user", "name").lean(),
+      Product.find({ stock: { $lte: 5 } })
+        .sort({ stock: 1, name: 1 })
+        .limit(6)
+        .select("name photo stock")
+        .lean(),
     ]);
 
-    const thisMonthRevenue = thisMonthOrders.reduce(
-      (total, order) => total + (order.total || 0),
-      0
-    );
+    const gender = (name: string) => genders.find((row) => row._id === name)?.count ?? 0;
+    const [male, female, other] = ["male", "female", "other"].map(gender);
 
-    const lastMonthRevenue = lastMonthOrders.reduce(
-      (total, order) => total + (order.total || 0),
-      0
-    );
-
-    const changePercent = {
-      revenue: calculatePercentage(thisMonthRevenue, lastMonthRevenue),
-      product: calculatePercentage(
-        thisMonthProducts.length,
-        lastMonthProducts.length
-      ),
-      user: calculatePercentage(thisMonthUsers.length, lastMonthUsers.length),
-      order: calculatePercentage(
-        thisMonthOrders.length,
-        lastMonthOrders.length
-      ),
-    };
-
-    const revenue = allOrders.reduce(
-      (total, order) => total + (order.total || 0),
-      0
-    );
-
-    const count = {
-      revenue,
-      product: productsCount,
-      user: usersCount,
-      order: allOrders.length,
-    };
-
-    const orderMonthCounts = new Array(6).fill(0);
-    const orderMonthyRevenue = new Array(6).fill(0);
-
-    lastSixMonthOrders.forEach((order) => {
-      const creationDate = order.createdAt;
-      const monthDiff = (today.getMonth() - creationDate.getMonth() + 12) % 12;
-
-      if (monthDiff < 6) {
-        orderMonthCounts[6 - monthDiff - 1] += 1;
-        orderMonthyRevenue[6 - monthDiff - 1] += order.total;
-      }
-    });
-
-    const categoryCount = await getInventories({
-      categories,
-      productsCount,
-    });
-
-    const userRatio = {
-      male: usersCount - femaleUsersCount,
-      female: femaleUsersCount,
-    };
-
-    const modifiedLatestTransaction = latestTransaction.map((i) => ({
-      _id: i._id,
-      discount: i.discount,
-      amount: i.total,
-      quantity: i.orderItems.length,
-      status: i.status,
-    }));
-
-    stats = {
-      categoryCount,
-      changePercent,
-      count,
-      chart: {
-        order: orderMonthCounts,
-        revenue: orderMonthyRevenue,
+    return {
+      count: {
+        revenue: totals.revenue,
+        order: orderCount,
+        product: productCount,
+        user: userCount,
       },
-      userRatio,
-      latestTransaction: modifiedLatestTransaction,
+      changePercent: {
+        revenue: lastTwo(orders("total")),
+        order: lastTwo(orders("count")),
+        product: lastTwo(products("count")),
+        user: lastTwo(users("count")),
+      },
+      chart: { order: orders("count"), revenue: orders("total") },
+      categories,
+      userRatio: { male, female, other, unknown: userCount - male - female - other },
+      latestOrders: latest.map((order) => ({
+        _id: order._id,
+        customer: (order.user as unknown as { name?: string } | null)?.name ?? "Deleted customer",
+        quantity: order.orderItems.reduce((sum, item) => sum + item.quantity, 0),
+        amount: order.total,
+        status: order.status,
+      })),
+      lowStock,
     };
-
-    myCache.set(key, JSON.stringify(stats));
-  }
-
-  return res.status(200).json({
-    success: true,
-    stats,
   });
+  res.json({ success: true, stats });
 });
 
-export const getPieCharts = TryCatch(async (req, res, next) => {
-  let charts;
-  const key = "admin-pie-charts";
+export const pieCharts = handler(async (_req, res) => {
+  const charts = await cached("admin:pie", async () => {
+    const yearsAgo = (years: number) => {
+      const date = new Date();
+      date.setFullYear(date.getFullYear() - years);
+      return date;
+    };
 
-  if (myCache.has(key)) charts = JSON.parse(myCache.get(key) as string);
-  else {
-    const allOrderPromise = Order.find({}).select([
-      "total",
-      "discount",
-      "subtotal",
-      "tax",
-      "shippingCharges",
-    ]);
+    const [statuses, categories, productCount, soldOut, totals, under20, from20, over40, noAge, admins, customers] =
+      await Promise.all([
+        Order.aggregate<{ _id: string; count: number }>([
+          { $group: { _id: "$status", count: { $sum: 1 } } },
+        ]),
+        categoryShares(),
+        Product.countDocuments(),
+        Product.countDocuments({ stock: { $lte: 0 } }),
+        orderTotals(),
+        User.countDocuments({ dob: { $gt: yearsAgo(20) } }),
+        User.countDocuments({ dob: { $lte: yearsAgo(20), $gt: yearsAgo(40) } }),
+        User.countDocuments({ dob: { $lte: yearsAgo(40) } }),
+        User.countDocuments({ dob: null }),
+        User.countDocuments({ role: "admin" }),
+        User.countDocuments({ role: "user" }),
+      ]);
+    const status = (name: string) => statuses.find((row) => row._id === name)?.count ?? 0;
 
-    const [
-      processingOrder,
-      shippedOrder,
-      deliveredOrder,
+    return {
+      orderStatus: {
+        processing: status("Processing"),
+        shipped: status("Shipped"),
+        delivered: status("Delivered"),
+        cancelled: status("Cancelled"),
+      },
       categories,
-      productsCount,
-      outOfStock,
-      allOrders,
-      allUsers,
-      adminUsers,
-      customerUsers,
-    ] = await Promise.all([
-      Order.countDocuments({ status: "Processing" }),
-      Order.countDocuments({ status: "Shipped" }),
-      Order.countDocuments({ status: "Delivered" }),
-      Product.distinct("category"),
-      Product.countDocuments(),
-      Product.countDocuments({ stock: { $lte: 0 } }),
-      allOrderPromise,
-      User.find({}).select(["dob"]),
-      User.countDocuments({ role: "admin" }),
-      User.countDocuments({ role: "user" }),
-    ]);
-
-    const orderFullfillment = {
-      processing: processingOrder,
-      shipped: shippedOrder,
-      delivered: deliveredOrder,
+      stock: { inStock: productCount - soldOut, soldOut },
+      // Adds up to revenue: what shoppers paid, split by what it was for.
+      revenue: {
+        products: totals.sales - totals.discount,
+        tax: totals.tax,
+        delivery: totals.delivery,
+      },
+      ages: { under20, from20to39: from20, over40, unknown: noAge },
+      roles: { admin: admins, customer: customers },
     };
-
-    const productCategories = await getInventories({
-      categories,
-      productsCount,
-    });
-
-    const stockAvailablity = {
-      inStock: productsCount - outOfStock,
-      outOfStock,
-    };
-
-    const grossIncome = allOrders.reduce(
-      (prev, order) => prev + (order.total || 0),
-      0
-    );
-
-    const discount = allOrders.reduce(
-      (prev, order) => prev + (order.discount || 0),
-      0
-    );
-
-    const productionCost = allOrders.reduce(
-      (prev, order) => prev + (order.shippingCharges || 0),
-      0
-    );
-
-    const burnt = allOrders.reduce((prev, order) => prev + (order.tax || 0), 0);
-
-    const marketingCost = Math.round(grossIncome * (30 / 100));
-
-    const netMargin =
-      grossIncome - discount - productionCost - burnt - marketingCost;
-
-    const revenueDistribution = {
-      netMargin,
-      discount,
-      productionCost,
-      burnt,
-      marketingCost,
-    };
-
-    const usersAgeGroup = {
-      teen: allUsers.filter((i) => i.age < 20).length,
-      adult: allUsers.filter((i) => i.age >= 20 && i.age < 40).length,
-      old: allUsers.filter((i) => i.age >= 40).length,
-    };
-
-    const adminCustomer = {
-      admin: adminUsers,
-      customer: customerUsers,
-    };
-
-    charts = {
-      orderFullfillment,
-      productCategories,
-      stockAvailablity,
-      revenueDistribution,
-      usersAgeGroup,
-      adminCustomer,
-    };
-
-    myCache.set(key, JSON.stringify(charts));
-  }
-
-  return res.status(200).json({
-    success: true,
-    charts,
   });
+  res.json({ success: true, charts });
 });
 
-export const getBarCharts = TryCatch(async (req, res, next) => {
-  let charts;
-  const key = "admin-bar-charts";
-
-  if (myCache.has(key)) charts = JSON.parse(myCache.get(key) as string);
-  else {
-    const today = new Date();
-
-    const sixMonthsAgo = new Date();
-    sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
-
-    const twelveMonthsAgo = new Date();
-    twelveMonthsAgo.setMonth(twelveMonthsAgo.getMonth() - 12);
-
-    const sixMonthProductPromise = Product.find({
-      createdAt: {
-        $gte: sixMonthsAgo,
-        $lte: today,
-      },
-    }).select("createdAt");
-
-    const sixMonthUsersPromise = User.find({
-      createdAt: {
-        $gte: sixMonthsAgo,
-        $lte: today,
-      },
-    }).select("createdAt");
-
-    const twelveMonthOrdersPromise = Order.find({
-      createdAt: {
-        $gte: twelveMonthsAgo,
-        $lte: today,
-      },
-    }).select("createdAt");
-
+export const barCharts = handler(async (_req, res) => {
+  const charts = await cached("admin:bar", async () => {
     const [products, users, orders] = await Promise.all([
-      sixMonthProductPromise,
-      sixMonthUsersPromise,
-      twelveMonthOrdersPromise,
+      monthly(Product, 6),
+      monthly(User, 6),
+      monthly(Order, 12, { match: SOLD }),
     ]);
-
-    const productCounts = getChartData({ length: 6, today, docArr: products });
-    const usersCounts = getChartData({ length: 6, today, docArr: users });
-    const ordersCounts = getChartData({ length: 12, today, docArr: orders });
-
-    charts = {
-      users: usersCounts,
-      products: productCounts,
-      orders: ordersCounts,
-    };
-
-    myCache.set(key, JSON.stringify(charts));
-  }
-
-  return res.status(200).json({
-    success: true,
-    charts,
+    return { products: products("count"), users: users("count"), orders: orders("count") };
   });
+  res.json({ success: true, charts });
 });
 
-export const getLineCharts = TryCatch(async (req, res, next) => {
-  let charts;
-  const key = "admin-line-charts";
-
-  if (myCache.has(key)) charts = JSON.parse(myCache.get(key) as string);
-  else {
-    const today = new Date();
-
-    const twelveMonthsAgo = new Date();
-    twelveMonthsAgo.setMonth(twelveMonthsAgo.getMonth() - 12);
-
-    const baseQuery = {
-      createdAt: {
-        $gte: twelveMonthsAgo,
-        $lte: today,
-      },
-    };
-
+export const lineCharts = handler(async (_req, res) => {
+  const charts = await cached("admin:line", async () => {
     const [products, users, orders] = await Promise.all([
-      Product.find(baseQuery).select("createdAt"),
-      User.find(baseQuery).select("createdAt"),
-      Order.find(baseQuery).select(["createdAt", "discount", "total"]),
+      monthly(Product, 12),
+      monthly(User, 12),
+      monthly(Order, 12, { sum: ["total", "discount"], match: SOLD }),
     ]);
-
-    const productCounts = getChartData({ length: 12, today, docArr: products });
-    const usersCounts = getChartData({ length: 12, today, docArr: users });
-    const discount = getChartData({
-      length: 12,
-      today,
-      docArr: orders,
-      property: "discount",
-    });
-    const revenue = getChartData({
-      length: 12,
-      today,
-      docArr: orders,
-      property: "total",
-    });
-
-    charts = {
-      users: usersCounts,
-      products: productCounts,
-      discount,
-      revenue,
+    return {
+      products: products("count"),
+      users: users("count"),
+      revenue: orders("total"),
+      discount: orders("discount"),
     };
-
-    myCache.set(key, JSON.stringify(charts));
-  }
-
-  return res.status(200).json({
-    success: true,
-    charts,
   });
+  res.json({ success: true, charts });
 });

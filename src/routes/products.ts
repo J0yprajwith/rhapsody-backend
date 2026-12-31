@@ -1,39 +1,24 @@
-import express from "express";
-import { adminOnly } from "../middlewares/auth.js";
+import { Router } from "express";
 import {
+  adminProducts,
+  allCategories,
   deleteProduct,
-  getAdminProducts,
-  getAllCategories,
-  getAllProducts,
-  getSingleProduct,
-  getlatestProducts,
+  latestProducts,
   newProduct,
+  searchProducts,
+  singleProduct,
   updateProduct,
 } from "../controllers/product.js";
-import { singleUpload ,singleUploadToMemory } from "../middlewares/multer.js";
+import { adminOnly } from "../middlewares/auth.js";
+import { photoUpload } from "../middlewares/upload.js";
 
-const app = express.Router();
-
-//To Create New Product  - /api/v1/product/new
-app.post("/new", adminOnly, singleUploadToMemory , newProduct);
-
-//To get all Products with filters  - /api/v1/product/all
-app.get("/all", getAllProducts);
-
-//To get last 10 Products  - /api/v1/product/latest
-app.get("/latest", getlatestProducts);
-
-//To get all unique Categories  - /api/v1/product/categories
-app.get("/categories", getAllCategories);
-
-//To get all Products   - /api/v1/product/admin-products
-app.get("/admin-products", adminOnly, getAdminProducts);
-
-// To get, update, delete Product
-app
-  .route("/:id")
-  .get(getSingleProduct)
-  .put(adminOnly, singleUploadToMemory, updateProduct)
-  .delete(adminOnly, deleteProduct);
-
-export default app;
+// /api/v1/product
+export const productRoutes = Router()
+  .get("/latest", latestProducts)
+  .get("/categories", allCategories)
+  .get("/all", searchProducts)
+  .get("/admin-products", adminOnly, adminProducts)
+  .post("/new", adminOnly, photoUpload, newProduct)
+  .get("/:id", singleProduct)
+  .put("/:id", adminOnly, photoUpload, updateProduct)
+  .delete("/:id", adminOnly, deleteProduct);

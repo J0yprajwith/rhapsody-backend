@@ -1,166 +1,78 @@
-import { Request } from "express";
-import { TryCatch } from "../middlewares/error.js";
-import { NewOrderRequestBody } from "../types/types.js";
+import type { Request } from "express";
+import { handler } from "../middlewares/error.js";
 import { Order } from "../models/order.js";
-import { invalidateCache, reduceStock } from "../utils/features.js";
-import ErrorHandler from "../utils/utility-class.js";
-import { myCache } from "../app.js";
-import { Coupon } from "../models/coupon.js";
-export const myOrders = TryCatch(async (req, res, next) => {
-  const { id: user } = req.query;
+import { cancelOrder, placeOrder, refundCancelled } from "../services/orders.js";
+import { statsChanged } from "../utils/cache.js";
+import { HttpError } from "../utils/http-error.js";
+import { confirmInput, readId } from "../utils/validate.js";
 
-  const key = `my-orders-${user}`;
-
-  let orders = [];
-
-  if (myCache.has(key)) orders = JSON.parse(myCache.get(key) as string);
-  else {
-    orders = await Order.find({ user });
-    myCache.set(key, JSON.stringify(orders));
-  }
-  return res.status(200).json({
-    success: true,
-    orders,
-  });
+export const newOrder = handler(async (req, res) => {
+  const { paymentIntentId } = confirmInput.parse(req.body ?? {});
+  const { order, created } = await placeOrder(paymentIntentId, req.user!._id);
+  res
+    .status(created ? 201 : 200)
+    .json({ success: true, message: "Order placed", orderId: order._id });
 });
 
-export const allOrders = TryCatch(async (req, res, next) => {
-  const key = `all-orders`;
-
-  let orders = [];
-
-  if (myCache.has(key)) orders = JSON.parse(myCache.get(key) as string);
-  else {
-    orders = await Order.find().populate("user", "name");
-    myCache.set(key, JSON.stringify(orders));
-  }
-  return res.status(200).json({
-    success: true,
-    orders,
-  });
+export const myOrders = handler(async (req, res) => {
+  const orders = await Order.find({ user: req.user!._id }).sort({ createdAt: -1 }).lean();
+  res.json({ success: true, orders });
 });
 
-export const getSingleOrder = TryCatch(async (req, res, next) => {
-  const { id } = req.params;
-  const key = `order-${id}`;
-
-  let order;
-
-
-  if (myCache.has(key)) order = JSON.parse(myCache.get(key) as string);
-  else {
-    order = await Order.findById(id).populate("user", {"name":1,"role":1});
- 
-    if (!order) return next(new ErrorHandler("Order Not Found", 404));
-
-    myCache.set(key, JSON.stringify(order));
-  }
-  
-  return res.status(200).json({
-    success: true,
-    order,
-  });
+export const allOrders = handler(async (_req, res) => {
+  const orders = await Order.find().sort({ createdAt: -1 }).populate("user", "name").lean();
+  res.json({ success: true, orders });
 });
 
-export const newOrder = TryCatch(
-  async (req: Request<{}, {}, NewOrderRequestBody>, res, next) => {
-    const {
-      shippingInfo,
-      orderItems,
-      user,
-      subtotal,
-      tax,
-      shippingCharges,
-      discount,
-      coupon,
-      total,
-    } = req.body;
+/** Shoppers can open their own orders. Admins can open any. */
+const findOrder = async (req: Request) => {
+  const order = await Order.findById(readId(req.params.id, "Order"));
+  const allowed = order && (req.user!.role === "admin" || order.user === req.user!._id);
+  // Same answer for "not yours" and "does not exist", so ids cannot be probed.
+  if (!allowed) throw new HttpError(404, "Order not found");
+  return order;
+};
 
-    if (!shippingInfo || !orderItems || !user || !subtotal || !tax || !total)
-      return next(new ErrorHandler("Please Enter All Fields", 400));
+export const singleOrder = handler(async (req, res) => {
+  const order = await findOrder(req);
+  await order.populate("user", "name email");
+  res.json({ success: true, order });
+});
 
-    const order = await Order.create({
-      shippingInfo,
-      orderItems,
-      user,
-      subtotal,
-      tax,
-      shippingCharges,
-      discount,
+export const processOrder = handler(async (req, res) => {
+  const order = await findOrder(req);
 
-      total,
-    });
-
-    await reduceStock(orderItems);
-await Coupon.findOneAndDelete({ code: coupon });
-    invalidateCache({
-      product: true,
-      order: true,
-      admin: true,
-      userId: user,
-      productId: order.orderItems.map((i) => String(i.productId)),
-    });
-
-    return res.status(201).json({
-      success: true,
-      message: "Order Placed Successfully",
-    });
-  }
-);
-
-export const processOrder = TryCatch(async (req, res, next) => {
-  const { id } = req.params;
-
-  const order = await Order.findById(id);
-
-  if (!order) return next(new ErrorHandler("Order Not Found", 404));
-
-  switch (order.status) {
-    case "Processing":
-      order.status = "Shipped";
-      break;
-    case "Shipped":
-      order.status = "Delivered";
-      break;
-    default:
-      order.status = "Delivered";
-      break;
-  }
+  if (order.status === "Processing") order.set({ status: "Shipped", shippedAt: new Date() });
+  else if (order.status === "Shipped")
+    order.set({ status: "Delivered", deliveredAt: new Date() });
+  else throw new HttpError(409, `This order is already ${order.status.toLowerCase()}`);
 
   await order.save();
-
-  invalidateCache({
-    product: false,
-    order: true,
-    admin: true,
-    userId: order.user,
-    orderId: String(order._id),
-  });
-
-  return res.status(200).json({
-    success: true,
-    message: "Order Processed Successfully",
-  });
+  statsChanged();
+  res.json({ success: true, message: `Order marked as ${order.status.toLowerCase()}` });
 });
 
-export const deleteOrder = TryCatch(async (req, res, next) => {
-  const { id } = req.params;
+export const cancel = handler(async (req, res) => {
+  const order = await findOrder(req);
+  const cancelled =
+    order.status === "Cancelled" && order.refund === "pending"
+      ? await refundCancelled(order)
+      : await cancelOrder(String(order._id));
 
-  const order = await Order.findById(id);
-  if (!order) return next(new ErrorHandler("Order Not Found", 404));
+  const message = {
+    refunded: `Order cancelled. ₹${cancelled.total} is on its way back to you.`,
+    pending: "Order cancelled. The refund did not go through yet; please try again shortly.",
+    manual: "Order cancelled. This older order needs to be refunded by hand.",
+  }[cancelled.refund ?? "pending"];
+  res.json({ success: true, message });
+});
+
+export const deleteOrder = handler(async (req, res) => {
+  const order = await findOrder(req);
+  if (order.status === "Processing" || order.status === "Shipped")
+    throw new HttpError(409, "Finish or cancel this order before deleting it");
 
   await order.deleteOne();
-
-  invalidateCache({
-    product: false,
-    order: true,
-    admin: true,
-    userId: order.user,
-    orderId: String(order._id),
-  });
-
-  return res.status(200).json({
-    success: true,
-    message: "Order Deleted Successfully",
-  });
+  statsChanged();
+  res.json({ success: true, message: "Order deleted" });
 });

@@ -1,34 +1,22 @@
-import express from "express";
-import { adminOnly } from "../middlewares/auth.js";
+import { Router } from "express";
 import {
   allCoupons,
-  applyDiscount,
-  createPaymentIntent,
   deleteCoupon,
-  getCoupon,
   newCoupon,
+  quote,
+  singleCoupon,
+  startPayment,
   updateCoupon,
 } from "../controllers/payment.js";
+import { adminOnly, customerOnly } from "../middlewares/auth.js";
+import { checkoutLimit } from "../middlewares/limits.js";
 
-const app = express.Router();
-
-// route - /api/v1/payment/create
-app.post("/create", createPaymentIntent);
-
-// route - /api/v1/payment/coupon/new
-app.get("/discount", applyDiscount);
-
-// route - /api/v1/payment/coupon/new
-app.post("/coupon/new", adminOnly, newCoupon);
-
-// route - /api/v1/payment/coupon/all
-app.get("/coupon/all", adminOnly, allCoupons);
-
-// route - /api/v1/payment/coupon/:id
-app
-  .route("/coupon/:id")
-  .get(adminOnly, getCoupon)
-  .put(adminOnly, updateCoupon)
-  .delete(adminOnly, deleteCoupon);
-
-export default app;
+// /api/v1/payment (the Stripe webhook is mounted in create-app.ts)
+export const paymentRoutes = Router()
+  .post("/quote", checkoutLimit, quote)
+  .post("/create", checkoutLimit, customerOnly, startPayment)
+  .get("/coupon/all", adminOnly, allCoupons)
+  .post("/coupon/new", adminOnly, newCoupon)
+  .get("/coupon/:id", adminOnly, singleCoupon)
+  .put("/coupon/:id", adminOnly, updateCoupon)
+  .delete("/coupon/:id", adminOnly, deleteCoupon);

@@ -1,75 +1,54 @@
-import { NextFunction, Request, Response } from "express";
+import { handler } from "../middlewares/error.js";
 import { User } from "../models/user.js";
-import { NewUserRequestBody } from "../types/types.js";
-import { TryCatch } from "../middlewares/error.js";
-import ErrorHandler from "../utils/utility-class.js";
+import { statsChanged } from "../utils/cache.js";
+import { HttpError } from "../utils/http-error.js";
+import { profileInput } from "../utils/validate.js";
 
-export const newUser = TryCatch(
-  async (
-    req: Request<{}, {}, NewUserRequestBody>,
-    res: Response,
-    next: NextFunction
-  ) => {
-    const { name, email, photo, gender, _id, dob } = req.body;
+/**
+ * Called after every Google sign-in. Creates the account the first time. Who
+ * the caller is comes only from the verified token, never from the body.
+ */
+export const signIn = handler(async (req, res) => {
+  const { uid, email, name, photo } = req.identity!;
+  const existing = await User.findById(uid);
+  if (existing)
+    return res.json({ success: true, message: `Welcome back, ${existing.name}`, user: existing });
 
-    let user = await User.findById(_id);
+  if (!email) throw new HttpError(400, "Your Google account has no email address");
 
-    if (user)
-      return res.status(200).json({
-        success: true,
-        message: `Welcome, ${user.name}`,
-      });
-
-    if (!_id || !name || !email || !photo || !gender || !dob)
-      return next(new ErrorHandler("Please add all fields", 400));
-
-    user = await User.create({
-      name,
+  const { gender, dob } = profileInput.parse(req.body ?? {});
+  try {
+    const user = await User.create({
+      _id: uid,
+      name: name || email.split("@")[0],
       email,
       photo,
       gender,
-      _id,
-      dob: new Date(dob),
+      dob,
     });
-
-    return res.status(201).json({
-      success: true,
-      message: `Welcome, ${user.name}`,
-    });
+    statsChanged();
+    return res.status(201).json({ success: true, message: `Welcome, ${user.name}`, user });
+  } catch (error) {
+    // Two tabs signing in at the same moment: the other one won.
+    const user = await User.findById(uid);
+    if (user) return res.json({ success: true, message: `Welcome, ${user.name}`, user });
+    throw error;
   }
-);
-
-export const getAllUsers = TryCatch(async (req, res, next) => {
-  const users = await User.find({});
-
-  return res.status(200).json({
-    success: true,
-    users,
-  });
 });
 
-export const getUser = TryCatch(async (req, res, next) => {
-  const id = req.params.id;
-  const user = await User.findById(id);
-
-  if (!user) return next(new ErrorHandler("Invalid Id", 400));
-
-  return res.status(200).json({
-    success: true,
-    user,
-  });
+export const allUsers = handler(async (_req, res) => {
+  const users = await User.find().sort({ createdAt: -1 });
+  res.json({ success: true, users });
 });
 
-export const deleteUser = TryCatch(async (req, res, next) => {
-  const id = req.params.id;
-  const user = await User.findById(id);
+export const deleteUser = handler(async (req, res) => {
+  const id = String(req.params.id);
+  if (id === req.user!._id)
+    throw new HttpError(409, "You cannot delete your own account from here");
 
-  if (!user) return next(new ErrorHandler("Invalid Id", 400));
+  const user = await User.findByIdAndDelete(id);
+  if (!user) throw new HttpError(404, "Customer not found");
 
-  await user.deleteOne();
-
-  return res.status(200).json({
-    success: true,
-    message: "User Deleted Successfully",
-  });
+  statsChanged();
+  res.json({ success: true, message: `${user.name} was removed` });
 });
